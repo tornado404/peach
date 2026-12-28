@@ -650,3 +650,55 @@ class BoundedReadTests(unittest.TestCase):
                                 media_io.mount_key(Path('//nas/other/x/one.mp4')))
         else:
             self.assertEqual(media_io.mount_key(Path('/Volumes/Media/x/one.mp4')), '/Volumes/Media')
+
+    def test_repeated_reads_reuse_daemon_pool_threads(self):
+        import concurrent.futures.thread as thread_pool
+        import threading
+
+        seen = set()
+        for _ in range(20):
+            seen.add(media_io.bounded(self.key, lambda: (threading.get_ident(), threading.current_thread()), timeout=1))
+        self.assertLessEqual(len(seen), 2)
+        for _ident, worker in seen:
+            self.assertTrue(worker.daemon)
+            self.assertTrue(worker.name.startswith('PeachMediaDeadline_'))
+            self.assertNotIn(worker, thread_pool._threads_queues)
+
+    def test_stuck_mounts_do_not_starve_an_unrelated_mount(self):
+        import threading
+
+        keys = (f'{self.key}-a', f'{self.key}-b')
+        other = f'{self.key}-other'
+        outcomes = []
+        with patch.object(media_io, 'REQUEST_SLOTS_PER_MOUNT', 2), \
+                patch.object(media_io, 'MAX_BOUNDED_POOLS', 2):
+            def run_stuck(mount):
+                try:
+                    media_io.bounded(mount, self._stuck, timeout=0.15)
+                except TimeoutError:
+                    outcomes.append(mount)
+
+            waiters = [threading.Thread(target=run_stuck, args=(k,)) for k in keys for _ in range(2)]
+            for thread in waiters:
+                thread.start()
+            deadline = time.monotonic() + 2
+            while any(media_io._bounded_active.get(k, 0) < 2 for k in keys) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            started = time.monotonic()
+            self.assertEqual(media_io.bounded(other, lambda: 'ok', timeout=1), 'ok')
+            self.assertLess(time.monotonic() - started, 0.5)
+            for thread in waiters:
+                thread.join(5)
+            self.assertEqual(len(outcomes), 4)
+            self.release.set()
+
+    def test_idle_pools_are_evicted_when_pool_limit_is_exceeded(self):
+        keys = (f'{self.key}-1', f'{self.key}-2', f'{self.key}-3')
+        with patch.object(media_io, 'MAX_BOUNDED_POOLS', 2):
+            self.assertEqual(media_io.bounded(keys[0], lambda: 'ok', timeout=1), 'ok')
+            first_pool = media_io._bounded_pools[keys[0]]
+            self.assertEqual(media_io.bounded(keys[1], lambda: 'ok', timeout=1), 'ok')
+            self.assertEqual(media_io.bounded(keys[2], lambda: 'ok', timeout=1), 'ok')
+            self.assertNotIn(keys[0], media_io._bounded_pools)
+            self.assertTrue(first_pool._shutdown)
+            self.assertLessEqual(len(media_io._bounded_pools), 2)

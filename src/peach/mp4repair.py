@@ -16,6 +16,7 @@ import os
 import struct
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,6 +41,9 @@ UNDECODABLE_RATIO = 10000
 SIDECAR_MAGIC = b"PEACHMP4\x02"
 LEGACY_SIDECAR_MAGIC = b"PEACHMP4\x01"
 SIDECAR_SUFFIX = ".mp4hdr"
+#: 缺失边车的负缓存 TTL 与容量上限；避免未修复片源的每个 206 Range 都重读磁盘。
+NEGATIVE_CACHE_TTL_SECONDS = 30.0
+NEGATIVE_CACHE_SIZE = 256
 
 
 class RepairUnavailable(UserFacingError, RuntimeError):
@@ -594,7 +598,9 @@ class HeaderRepairStore:
     所以只在后台算、一次只算一部，算不出来就记下来别再试——调用方照旧走转码分片。
     """
 
-    def __init__(self, root: Path, resolver, *, max_concurrent: int = 1, cached: int = 4, runs=None):
+    def __init__(self, root: Path, resolver, *, max_concurrent: int = 1, cached: int = 4,
+                 missing_cache_size: int = NEGATIVE_CACHE_SIZE,
+                 missing_ttl: float = NEGATIVE_CACHE_TTL_SECONDS, runs=None):
         self.root = Path(root)
         self.resolver = resolver
         self._slots = threading.Semaphore(max(1, max_concurrent))
@@ -605,6 +611,11 @@ class HeaderRepairStore:
         # 同时在播的片子就那么一两部，留最近几份在手边，别反复读同一个文件。
         self._cached: dict[str, RepairedHeader] = {}
         self._cache_size = max(1, cached)
+        # 缺失边车短时负缓存（按含大小与 mtime_ns 的文件名分键），写入新边车或指纹变化时失效。
+        self._missing: dict[str, float] = {}
+        self._missing_size = max(1, missing_cache_size)
+        self._missing_ttl = max(0.0, missing_ttl)
+        self._write_version = 0
         self._guard = threading.Lock()
         self.runs = runs
         self._jobs = {}
@@ -623,16 +634,29 @@ class HeaderRepairStore:
         name = self._name(asset_id, source, stat)
         if not name:
             return None
+        now = time.monotonic()
         with self._guard:
             header = self._cached.get(name)
-        if header is not None:
-            return header
+            if header is not None:
+                return header
+            expires_at = self._missing.get(name)
+            if expires_at is not None:
+                if now < expires_at:
+                    return None
+                self._missing.pop(name, None)
+            version = self._write_version
         header = read_sidecar(self.root / name)
-        if header is not None:
-            with self._guard:
-                if len(self._cached) >= self._cache_size:
+        with self._guard:
+            if header is not None:
+                self._missing.pop(name, None)
+                if name not in self._cached and len(self._cached) >= self._cache_size:
                     self._cached.pop(next(iter(self._cached)))
                 self._cached[name] = header
+            elif self._missing_ttl > 0 and self._write_version == version:
+                self._missing.pop(name, None)
+                if len(self._missing) >= self._missing_size:
+                    self._missing.pop(next(iter(self._missing)))
+                self._missing[name] = time.monotonic() + self._missing_ttl
         return header
 
     def has_invalid_sidecar(self, asset_id: int, source: Path, *, stat=None) -> bool:
@@ -699,6 +723,9 @@ class HeaderRepairStore:
                            if value is not None}
                 header = repaired_header(source, ffprobe.path, **options)
                 write_sidecar(self.root / name, header)
+                with self._guard:
+                    self._write_version += 1
+                    self._missing.pop(name, None)
             finally:
                 self._slots.release()
             for stale in self.root.glob(f"{asset_id}-*{SIDECAR_SUFFIX}"):

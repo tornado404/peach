@@ -12,7 +12,7 @@ import { SCRAPING_KEY, SCRAPING_SETTINGS_URL, fetchSources, type BrowserMode, ty
 import { ErrorText, Rows, Section, Stack } from './section';
 import { t } from '../../i18n';
 
-const MODES: BrowserMode[] = ['window', 'headless'];
+const MODES: BrowserMode[] = ['headless', 'window'];
 const modeLabel = (mode: BrowserMode) => mode === 'headless' ? t('settings:scrapingBrowser.headless') : t('settings:scrapingBrowser.window');
 
 export function useScrapingBrowser(active: boolean) {
@@ -42,7 +42,7 @@ export function ScrapingBrowserSettings({ sources, receipt }: {
       {sources.data?.browser_available ? <Rows>
         <SettingsRow label={t('settings:scrapingBrowser.mode')} description={t('settings:scrapingBrowser.modeHelp')}>
           <div id="scrapingBrowserModeSetting" className="shrink-0">
-            <Select aria-label={t('settings:scrapingBrowser.mode')} selectedKey={sources.data?.browser_mode ?? 'window'}
+            <Select aria-label={t('settings:scrapingBrowser.mode')} selectedKey={sources.data?.browser_mode ?? 'headless'}
               isDisabled={save.isPending}
               onSelectionChange={(key) => { if (key !== null) save.mutate(String(key) as BrowserMode) }}>
               {MODES.map((mode) => <SelectItem key={mode} id={mode}>{modeLabel(mode)}</SelectItem>)}

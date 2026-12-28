@@ -308,6 +308,73 @@ class StalledMountTests(unittest.TestCase):
         self.assertEqual(path, self.video)
         self.assertEqual(found.st_size, 4)
 
+    def test_located_cache_reuses_resolved_stat_within_ttl_and_expires(self):
+        backend = FilesystemBackend([self.root], self.root / "snapshots")
+        self.assertTrue(backend.allowed_roots)
+        asset = MediaAsset(1, str(self.video), None)
+        with patch("peach.media.monotonic", return_value=10.0), \
+                patch("peach.media.bounded_normalized_path", wraps=media_module.bounded_normalized_path) as norm, \
+                patch("peach.media.os.stat", wraps=os.stat) as stat_call:
+            first_path, first_stat = backend.located(asset)
+            second_path, second_stat = backend.located(asset)
+        self.assertEqual((first_path, second_path), (self.video, self.video))
+        self.assertEqual(first_stat.st_size, second_stat.st_size)
+        self.assertEqual(norm.call_count, 1)
+        self.assertEqual(stat_call.call_count, 1)
+
+        self.video.unlink()
+        with patch("peach.media.monotonic", return_value=10.0 + media_module.LOCATED_CACHE_TTL_SECONDS + 0.1):
+            with self.assertRaises(MediaUnavailable):
+                backend.located(asset)
+
+    def test_located_cache_clears_when_allowed_roots_change(self):
+        backend = FilesystemBackend([self.root], self.root / "snapshots")
+        asset = MediaAsset(1, str(self.video), None)
+        with patch("peach.media.monotonic", return_value=10.0):
+            self.assertEqual(backend.located(asset)[0], self.video)
+            other = self.root / "other"
+            other.mkdir()
+            backend.allowed_roots = [other]
+            with self.assertRaises(MediaUnavailable):
+                backend.located(asset)
+
+    def test_located_cache_skips_negative_results(self):
+        missing = self.root / "later.mp4"
+        backend = FilesystemBackend([self.root], self.root / "snapshots")
+        asset = MediaAsset(2, str(missing), None)
+        with patch("peach.media.monotonic", return_value=10.0):
+            with self.assertRaises(MediaUnavailable):
+                backend.located(asset)
+            missing.write_bytes(b"appeared")
+            path, found = backend.located(asset)
+        self.assertEqual(path, missing)
+        self.assertEqual(found.st_size, 8)
+
+    def test_located_cache_returns_stat_for_case_insensitive_match(self):
+        real = self.root / "ABW-999.MP4"
+        real.write_bytes(b"clip")
+        lower = self.root / "abw-999.mp4"
+        backend = FilesystemBackend([self.root], self.root / "snapshots")
+        asset = MediaAsset(3, str(lower), None)
+        real_stat = os.stat
+
+        def case_sensitive_stat(path, *args, **kwargs):
+            # macOS 默认 APFS 大小写不敏感；模拟大小写敏感挂载以走兜底分支。
+            if Path(path).name == "abw-999.mp4":
+                raise FileNotFoundError(path)
+            return real_stat(path, *args, **kwargs)
+
+        with patch("peach.media.monotonic", return_value=10.0), \
+                patch("peach.media.os.stat", side_effect=case_sensitive_stat), \
+                patch("peach.media._case_insensitive_match", wraps=media_module._case_insensitive_match) as match:
+            first_path, first_stat = backend.located(asset)
+            second_path, second_stat = backend.located(asset)
+        self.assertEqual(first_path, second_path)
+        self.assertIsNotNone(first_stat)
+        self.assertEqual(first_stat.st_size, 4)
+        self.assertEqual(second_stat.st_size, 4)
+        self.assertEqual(match.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

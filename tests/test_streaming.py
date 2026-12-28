@@ -507,6 +507,69 @@ class StreamSessionRegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(headers["content-type"], "video/mp4")
         self.assertEqual(body, b"")
 
+    async def test_spliced_response_closes_handle_on_stream_executor_when_disconnected(self):
+        """客户端断开时，`SplicedMp4Response` 必须在送流线程里关闭文件句柄，不得阻塞事件循环。"""
+        import threading
+        from peach.mp4repair import RepairedHeader
+        from peach.streaming import SplicedMp4Response
+
+        loop_thread = threading.get_ident()
+        close_threads: list[tuple[int, str]] = []
+        closed = threading.Event()
+
+        class TrackedHandle:
+            def __init__(self, data: bytes):
+                self._data = data
+                self._pos = 0
+
+            def seek(self, offset: int) -> int:
+                self._pos = offset
+                return offset
+
+            def read(self, size: int) -> bytes:
+                chunk = self._data[self._pos:self._pos + size]
+                self._pos += len(chunk)
+                return chunk
+
+            def close(self) -> None:
+                close_threads.append((threading.get_ident(), threading.current_thread().name))
+                closed.set()
+
+        class TrackedPath:
+            def open(self, _mode: str):
+                return TrackedHandle(b"OLDHEAD" + b"x" * 4096)
+
+        header = RepairedHeader(prefix=b"NEWHEADER", payload_start=7, payload_end=7 + 4096)
+        response = SplicedMp4Response(Path("dummy.mp4"), header)
+        response.chunk_size = 512
+        # `SplicedMp4Response` 仅对 `SmbResource` 原样保留，其余包成 `Path`，这里直接替换测试路径。
+        response.path = TrackedPath()
+        disconnected = asyncio.Event()
+        bodies: list[bytes] = []
+
+        async def receive() -> dict:
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict) -> None:
+            if message["type"] != "http.response.body":
+                return
+            bodies.append(message["body"])
+            if len(bodies) == 2:
+                disconnected.set()
+                await asyncio.sleep(0)
+
+        await response({
+            "type": "http", "method": "GET", "path": "/stream",
+            "headers": [(b"range", b"bytes=0-")],
+        }, receive, send)
+
+        self.assertTrue(closed.wait(5), "断开后应关闭文件句柄")
+        self.assertEqual(len(close_threads), 1)
+        self.assertNotEqual(close_threads[0][0], loop_thread)
+        self.assertTrue(close_threads[0][1].startswith("PeachStream"))
+        self.assertLess(len(bodies), 8)
+
     async def test_a_legacy_repair_streams_the_corrected_head_and_original_payload(self):
         import tempfile
         from pathlib import Path

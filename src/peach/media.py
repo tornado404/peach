@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
@@ -52,6 +53,11 @@ def bounded_normalized_path(path: Path | str) -> Path:
 
 
 CASE_MATCH_TTL_SECONDS = 5.0
+#: `FilesystemBackend.located` 的短 TTL 缓存时长与上限：播放与拖动期间浏览器会连续发出
+#: 十几个 206 Range 请求，macFUSE 上每次都做 `resolve()`、`os.stat()` 和 `media_io.bounded`
+#: 线程既慢又占挂载队列。只缓存确认存在的常规文件；每次命中仍核对授权根。
+LOCATED_CACHE_TTL_SECONDS = 2.0
+LOCATED_CACHE_LIMIT = 512
 
 
 @lru_cache(maxsize=512)
@@ -147,6 +153,8 @@ class FilesystemBackend:
         self._declared_roots = tuple(absolute_path(root) for root in allowed_roots)
         self._declared_snapshot = absolute_path(snapshot_root)
         self._resolved_roots: dict[object, Path] = {}
+        self._located_cache: dict[tuple[str, bool], tuple[Path, os.stat_result, float]] = {}
+        self._located_lock = threading.Lock()
 
     @property
     def allowed_roots(self) -> tuple[Path, ...]:
@@ -155,6 +163,9 @@ class FilesystemBackend:
     @allowed_roots.setter
     def allowed_roots(self, roots: Sequence[Path]) -> None:
         self._declared_roots = tuple(absolute_path(root) for root in roots)
+        self._resolved_roots.clear()
+        with self._located_lock:
+            self._located_cache.clear()
 
     @property
     def snapshot_root(self) -> Path:
@@ -178,12 +189,40 @@ class FilesystemBackend:
     def file_for(self, asset: MediaAsset, thumbnail: bool = False) -> Path:
         return self.located(asset, thumbnail=thumbnail)[0]
 
+    def _cached_located(self, cache_key: tuple[str, bool], thumbnail: bool) -> tuple[Path, os.stat_result] | None:
+        """读取短 TTL 缓存中的已验证路径与 stat；过期或不再位于当前授权根内时剔除。"""
+        now = monotonic()
+        with self._located_lock:
+            entry = self._located_cache.get(cache_key)
+            if entry is None:
+                return None
+            cached_path, cached_stat, cached_at = entry
+            if now - cached_at >= LOCATED_CACHE_TTL_SECONDS:
+                self._located_cache.pop(cache_key, None)
+                return None
+        roots = (self.snapshot_root,) if thumbnail else self.allowed_roots
+        if not any(within_root(cached_path, root) for root in roots):
+            with self._located_lock:
+                self._located_cache.pop(cache_key, None)
+            return None
+        return cached_path, cached_stat
+
+    def _cache_located(self, cache_key: tuple[str, bool], path: Path, stat_result: os.stat_result) -> None:
+        """有界缓存已确认存在的常规文件及其 stat；负结果与离线状态绝不写入。"""
+        now = monotonic()
+        with self._located_lock:
+            self._located_cache.pop(cache_key, None)
+            if len(self._located_cache) >= LOCATED_CACHE_LIMIT:
+                self._located_cache.pop(next(iter(self._located_cache)))
+            self._located_cache[cache_key] = (path, stat_result, now)
+
     def located(self, asset: MediaAsset, thumbnail: bool = False) -> tuple[Path, os.stat_result | None]:
         """`file_for` 外加确认存在时那一次 stat 的结果，供送流一路往下传。
 
         片源在网盘上时每次 stat 都是一趟网络往返；一个 Range 请求原先在这里、头修复查询、
-        ffprobe 画像缓存和 `FileResponse` 各 stat 一次。SMB 资源与大小写兜底匹配到的路径给 None。
-        挂载在期限内答不上时报 `MediaOffline`。
+        ffprobe 画像缓存和 `FileResponse` 各 stat 一次。已确认存在的常规文件会短时缓存，
+        以跳过连续 206 Range 请求里重复的 `resolve()`、stat 与 deadline 线程；每次命中仍核对
+        当前授权根。SMB 资源不进该缓存；挂载在期限内答不上时报 `MediaOffline`。
         """
         raw = asset.snapshot_path if thumbnail else asset.path
         if not raw:
@@ -199,6 +238,10 @@ class FilesystemBackend:
             except OSError:
                 raise MediaOffline(asset.id, remote.root_id) from None
             raise MediaUnavailable(asset.id)
+        cache_key = (raw, thumbnail)
+        cached = self._cached_located(cache_key, thumbnail)
+        if cached is not None:
+            return cached
         from . import media_io
         path = self._normalized(asset.id, raw, thumbnail)
         roots = (self.snapshot_root,) if thumbnail else self.allowed_roots
@@ -213,13 +256,24 @@ class FilesystemBackend:
         except (OSError, ValueError):
             found = None
         if found is not None and S_ISREG(found.st_mode):
+            self._cache_located(cache_key, path, found)
             return path, found
         try:
             matched = media_io.bounded(key, _case_insensitive_match, str(path.parent), path.name)
         except TimeoutError:
             raise self._offline(asset.id, raw) from None
         if matched is not None:
-            return path.parent / matched, None
+            resolved = path.parent / matched
+            try:
+                matched_stat = media_io.bounded(key, os.stat, resolved)
+            except TimeoutError:
+                raise self._offline(asset.id, raw) from None
+            except (OSError, ValueError):
+                matched_stat = None
+            if matched_stat is not None and S_ISREG(matched_stat.st_mode):
+                self._cache_located(cache_key, resolved, matched_stat)
+                return resolved, matched_stat
+            return resolved, None
         self._raise_unavailable(asset.id, raw, thumbnail)
 
     def _normalized(self, asset_id: int, raw: str, thumbnail: bool) -> Path:

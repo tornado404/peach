@@ -47,6 +47,8 @@ export interface DetailPlayerOptions {
   nativeVolumeSignal?: AbortSignal;
   /** 给定片源（关注条目的 `/follow-stream`）；不给就按作品的来源解析。 */
   source?: PlayerSource;
+  /** 已经提前发起的片源计划，与续播位置及 Video.js 加载并行。 */
+  sourcePromise?: Promise<PlayerSource> | undefined;
   /** 播放出错时要不要查来源状态判脱盘。关注条目的片源不在本机来源里，不查。 */
   checkSourceStatus?: boolean;
   size?: number | null | undefined;
@@ -95,7 +97,9 @@ export async function mountDetailPlayer(
   const resume = options.resume ?? null;
   if (resume?.autoplay) autoplay = true;
   if (options.guidePreview) autoplay = false;
-  const source = () => (options.source ? Promise.resolve(options.source) : detailStreamSource(item));
+  // 片源计划与 Video.js 模块加载并行，减少详情起播的串行等待。
+  const planned = options.guidePreview ? null
+    : (options.sourcePromise ?? (options.source ? Promise.resolve(options.source) : detailStreamSource(item)));
   /* 拉不到就退回原生 video，和「页面里没有 videojs」是同一个兜底出口。 */
   let videojs;
   try { videojs = await ensureVideojs() } catch {
@@ -103,7 +107,7 @@ export async function mountDetailPlayer(
     video.controls = true;
     if (options.guidePreview) return null;
     if (options.nativeVolumeSignal) mountVolumeMemory(video, options.nativeVolumeSignal);
-    source().then((next) => {
+    planned?.then((next) => {
       if (options.released?.()) return;
       if (options.nativeVolumeSignal) mountPlaybackLoudness(video, options.nativeVolumeSignal)(next.src);
       video.addEventListener('loadedmetadata', () => {
@@ -289,7 +293,7 @@ export async function mountDetailPlayer(
     session.ready = true;
     if (session.chrome?.statsButton) session.chrome.statsButton.hidden = false;
   });
-  if (!options.guidePreview) source().then((next) => {
+  if (planned) planned.then((next) => {
     if (!live()) return;
     const segmented = String(next.type || '').includes('mpegurl');
     const first = { ...next, fallback: next.fallback ?? (segmented ? directDetailSource(item) : undefined) };
@@ -443,12 +447,15 @@ export function mountPlayer(video: HTMLVideoElement, options: MountPlayerOptions
     if (detailPlayer() === player) { setDetailPlayer(null); stopPlayerPanels() }
     disposePlayer(player);
   };
+  const existing = detailPlayer();
+  const sourcePromise = !guidePreview && kind === 'item' && (!existing || existing.isDisposed())
+    ? detailStreamSource(item) : undefined;
   const mount = async () => {
     const resume = guidePreview ? null : options.resume ?? {
       time: await resolvePlaybackPosition(key, item, host.settings().resumeRestartPercent, resumeRequest.signal), autoplay: false,
     };
     return released ? null : mountDetailPlayer(item, video, guidePreview ? false : options.autoplay ?? host.settings().detailAutoplay,
-      { ...detail, resume, released: () => released });
+      { ...detail, resume, sourcePromise, released: () => released });
   };
   void mount().then((mounted) => {
     player = mounted;

@@ -135,6 +135,30 @@ describe('远端源只扫接触印相', () => {
     vi.unstubAllGlobals();
   });
 
+  it('离开重进后，旧的接触印相预载回调不会提前放开新一轮的闸', () => {
+    const preloads: HTMLImageElement[] = [];
+    const RealImage = globalThis.Image;
+    vi.stubGlobal('Image', class { constructor() { const img = new RealImage(); preloads.push(img); return img; } });
+    const el = card();
+    wireHover(el, { id: 7, location: '115', has_thumb: true });
+    enter(el);
+    el.querySelector<HTMLImageElement>('img.ui-hvframes')!.dispatchEvent(new Event('load'));
+    vi.advanceTimersByTime(430);
+    expect(preloads).toHaveLength(1);
+    leave(el);
+    enter(el);
+    el.querySelector<HTMLImageElement>('img.ui-hvframes')!.dispatchEvent(new Event('load'));
+    vi.advanceTimersByTime(430);
+    expect(preloads).toHaveLength(2);
+    preloads[0]!.onload!(new Event('load'));
+    vi.advanceTimersByTime(430);
+    expect(preloads).toHaveLength(2);
+    preloads[1]!.onerror!(new Event('error'));
+    vi.advanceTimersByTime(430);
+    expect(preloads).toHaveLength(3);
+    vi.unstubAllGlobals();
+  });
+
   it('没有接触印相就不挂预览', () => {
     const el = card();
     wireHover(el, { id: 7, location: 'pikpak', has_thumb: false });
@@ -259,6 +283,20 @@ describe('本地文件拉真视频', () => {
     settings.enabled = false;
     vi.advanceTimersByTime(340);
     expect(local.querySelector('video')).toBeNull();
+  });
+
+  it('本地预览视频报错时立刻撤掉节点并取消长悬停', () => {
+    settings.hoverDelaySeconds = 3;
+    const el = card();
+    wireHover(el, { id: 1, location: 'local' });
+    enter(el);
+    vi.advanceTimersByTime(340);
+    const video = el.querySelector<HTMLVideoElement>('video.hv')!;
+    video.dispatchEvent(new Event('error'));
+    vi.advanceTimersByTime(5000);
+    expect(el.querySelector('video.hv')).toBeNull();
+    expect(el.hasAttribute('data-previewing')).toBe(false);
+    expect(el.hasAttribute('data-longhover')).toBe(false);
   });
 
   it('遮挡在防抖期间打开，到点也不放', () => {

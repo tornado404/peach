@@ -73,15 +73,17 @@ function followStreamSource(item: PlayerItem): PlayerSource | null {
  *  计划带上这台浏览器的解码能力（`decode=`，ADR-0163）：报了能解 HEVC，HEVC 片子直放原文件。
  *  回来的片源记着报了什么（`decode`），播放器据此决定要不要盯着首帧、解不出来时换 `fallbackStreamSource`。 */
 export async function playableStreamSource(
-  item: PlayerItem, session: string, hevc: HevcPlayback = 'auto',
+  item: PlayerItem, session: string, hevc: HevcPlayback = 'auto', signal?: AbortSignal,
 ): Promise<PlayerSource> {
   const proxied = followStreamSource(item);
   if (proxied) return proxied;
+  if (signal?.aborted) return directStreamSource(item, session);
   const decode = await decodeParam(hevc).catch(() => '');
+  if (signal?.aborted) return directStreamSource(item, session);
   const started = performance.now();
   try {
     const plan = await api(`/api/stream-plan?id=${item.id}&session=${encodeURIComponent(session)}`
-      + (decode ? `&decode=${decode}` : '')) as
+      + (decode ? `&decode=${decode}` : ''), signal ? { signal } : undefined) as
       { protocol?: string; src?: string; mime_type?: string; original_src?: string; original_mime_type?: string;
         fallback_src?: string; fallback_mime_type?: string } | null;
     if (plan?.src) {
@@ -97,17 +99,19 @@ export async function playableStreamSource(
       }
       return planned;
     }
-  } catch { /* 取不到计划就直读 */ }
+  } catch { /* 取不到计划或已取消就退回直读 */ }
   finally {
-    reportSlowLoad('playback-plan', performance.now() - started, { asset_id: item.id });
+    if (!signal?.aborted) reportSlowLoad('playback-plan', performance.now() - started, { asset_id: item.id });
   }
   return directStreamSource(item, session);
 }
 
 /** 报了能解却解不出来：这台浏览器记下失败（此后 30 天不再报 HEVC），换一份不报能力的计划。 */
-export function fallbackStreamSource(item: PlayerItem, session: string): Promise<PlayerSource> {
+export function fallbackStreamSource(
+  item: PlayerItem, session: string, signal?: AbortSignal,
+): Promise<PlayerSource> {
   rememberDecodeFailure();
-  return playableStreamSource(item, session, 'transcode');
+  return playableStreamSource(item, session, 'transcode', signal);
 }
 
 /** 通知服务端放掉这一路读取。结果写到 `<html data-peach-stream-cancel>` 上，e2e 据此核对。 */
@@ -124,6 +128,7 @@ export function cancelStreamSession(session: string): void {
    舞台与小窗同一时刻只放一条，共用一个会话：从详情进小窗时读取接着用，小窗里换片或关掉时
    才取消。 */
 let detailSession = '';
+let detailPlanAbort: AbortController | null = null;
 
 export function detailStreamSession(): string { return detailSession }
 
@@ -132,11 +137,28 @@ function ensureDetailSession(): string {
   return detailSession;
 }
 
+function withDetailPlanSignal(run: (signal: AbortSignal) => Promise<PlayerSource>): Promise<PlayerSource> {
+  detailPlanAbort?.abort();
+  const controller = new AbortController();
+  detailPlanAbort = controller;
+  return run(controller.signal).finally(() => {
+    if (detailPlanAbort === controller) detailPlanAbort = null;
+  });
+}
+
 export const directDetailSource = (item: PlayerItem): PlayerSource => directStreamSource(item, ensureDetailSession());
-export const detailStreamSource = (item: PlayerItem): Promise<PlayerSource> => playableStreamSource(item, ensureDetailSession());
-export const detailFallbackSource = (item: PlayerItem): Promise<PlayerSource> => fallbackStreamSource(item, ensureDetailSession());
+export const detailStreamSource = (item: PlayerItem): Promise<PlayerSource> => {
+  const session = ensureDetailSession();
+  return withDetailPlanSignal((signal) => playableStreamSource(item, session, 'auto', signal));
+};
+export const detailFallbackSource = (item: PlayerItem): Promise<PlayerSource> => {
+  const session = ensureDetailSession();
+  return withDetailPlanSignal((signal) => fallbackStreamSource(item, session, signal));
+};
 
 export function cancelDetailStream(): void {
+  detailPlanAbort?.abort();
+  detailPlanAbort = null;
   const session = detailSession;
   if (!session) return;
   detailSession = '';

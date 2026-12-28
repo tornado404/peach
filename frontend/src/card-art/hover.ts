@@ -114,8 +114,8 @@ export function wireHover(el: HTMLElement, it: HoverItem): void {
           t = setInterval(() => {
             if (layer !== pending || loading) return;
             const next = (i + 1) % 9, pre = new Image(); loading = true;
-            pre.onload = () => { if (layer === pending) { layer.src = pre.src; i = next; } loading = false; };
-            pre.onerror = () => { loading = false; };
+            pre.onload = () => { if (layer === pending) { layer.src = pre.src; i = next; loading = false; } };
+            pre.onerror = () => { if (layer === pending) loading = false; };
             pre.src = `/poster?id=${it.id}&c=${next}`;
           }, 430);
         }, { once: true });
@@ -157,6 +157,7 @@ export function wireHover(el: HTMLElement, it: HoverItem): void {
         else video.addEventListener('playing', reveal, { once: true });
         video._hop = setInterval(() => { si = (si + 1) % SEG.length; seek(); }, 1400);
       }, { once: true });
+      video.addEventListener('error', () => { if (v === video) stop(); }, { once: true });
       pic.appendChild(video); video.play().catch(() => {});
     }, 340);                         // 340ms 防抖，鼠标划过不触发
   };

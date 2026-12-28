@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import subprocess
 import threading
@@ -33,6 +34,8 @@ PROBE_TIMEOUT_SECONDS = 20
 #: 探测失败记多久。键里有大小和修改时间，文件换了自然重探；冷却只挡同一份文件反复白等。
 PROBE_FAILURE_SECONDS = 300
 PROFILE_CACHE_LIMIT = 512
+PROFILE_CACHE_FILE = "media-profiles.json"
+PROFILE_CACHE_VERSION = 1
 _UNKNOWN = object()
 #: 整片软件转码最多占一半核。不设上限时 libx264 在 8 核 M1 上实测吃到 ~600% CPU，
 #: 同时在播的 HLS 分片、Safari 解码和 Jellyfin 都被它挤慢。
@@ -151,6 +154,98 @@ class TranscodeService:
         #: 探测失败的文件到冷却结束的时刻（`time.monotonic()`），键同上。
         self._failed_probes: dict[tuple[str, int, int], float] = {}
         self._probing: dict[tuple[str, int, int], threading.Lock] = {}
+        self._profile_cache_path = (Path(state_root) / PROFILE_CACHE_FILE) if state_root is not None else None
+        self._persist_lock = threading.Lock()
+        if self._profile_cache_path is not None:
+            self._load_profiles()
+
+    def _load_profiles(self) -> None:
+        """启动时加载已持久化的 ffprobe 画像；文件缺失、损坏或版本不符时静默忽略。"""
+        path = self._profile_cache_path
+        if path is None:
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(payload, dict) or payload.get("version") != PROFILE_CACHE_VERSION:
+            return
+        entries = payload.get("profiles")
+        if not isinstance(entries, list):
+            return
+        with self._locks_guard:
+            for item in entries:
+                if not isinstance(item, list) or len(item) != 4:
+                    continue
+                source_key, size, mtime_ns, fields = item
+                if (not isinstance(source_key, str) or not source_key
+                        or type(size) is not int or size < 0
+                        or type(mtime_ns) is not int
+                        or not isinstance(fields, dict)):
+                    continue
+                video_codec = fields.get("video_codec")
+                pixel_format = fields.get("pixel_format")
+                audio_codec = fields.get("audio_codec")
+                duration = fields.get("duration", 0.0)
+                decode_order = fields.get("decode_order_timestamps", False)
+                codec_tag = fields.get("codec_tag", "")
+                if (not isinstance(video_codec, str) or not video_codec
+                        or not isinstance(pixel_format, str)
+                        or not isinstance(audio_codec, str)
+                        or not isinstance(codec_tag, str)
+                        or type(decode_order) is not bool
+                        or isinstance(duration, bool)
+                        or not isinstance(duration, (int, float))
+                        or not math.isfinite(duration)
+                        or duration < 0):
+                    continue
+                profile = _MediaProfile(
+                    video_codec=video_codec,
+                    pixel_format=pixel_format,
+                    audio_codec=audio_codec,
+                    duration=float(duration),
+                    decode_order_timestamps=decode_order,
+                    codec_tag=codec_tag,
+                )
+                _remember(self._native_profiles, (source_key, size, mtime_ns), profile)
+
+    def _save_profiles(self) -> None:
+        """原子写入持久化画像缓存；仅在冷探测成功时调用，失败只记调试日志。"""
+        path = self._profile_cache_path
+        if path is None:
+            return
+        with self._persist_lock:
+            # 在持久化锁内取快照，避免并发冷探测时旧快照覆盖新写入。
+            with self._locks_guard:
+                entries = [
+                    [
+                        key[0], key[1], key[2],
+                        {
+                            "video_codec": profile.video_codec,
+                            "pixel_format": profile.pixel_format,
+                            "audio_codec": profile.audio_codec,
+                            "duration": profile.duration,
+                            "decode_order_timestamps": profile.decode_order_timestamps,
+                            "codec_tag": profile.codec_tag,
+                        },
+                    ]
+                    for key, profile in self._native_profiles.items()
+                ]
+            blob = json.dumps(
+                {"version": PROFILE_CACHE_VERSION, "profiles": entries},
+                ensure_ascii=False, allow_nan=False,
+            ).encode("utf-8")
+            temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temporary.write_bytes(blob)
+                os.replace(temporary, path)
+            except OSError:
+                logger.debug("Failed to persist media profile cache: %s", path, exc_info=True)
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     @staticmethod
     def needs_transcode(source: Path) -> bool:
@@ -230,6 +325,7 @@ class TranscodeService:
             return False
         profile = self._profile_for(source, session, registry, stat)
         return bool(profile and video_decodes(profile, decode)
+                    and (profile.video_codec != "hevc" or profile.codec_tag != "hev1" or "hev1" in decode)
                     and profile.audio_codec in ORIGINAL_AUDIO_CODECS
                     and not profile.decode_order_timestamps)
 
@@ -283,6 +379,8 @@ class TranscodeService:
                     else:
                         self._failed_probes.pop(key, None)
                         _remember(self._native_profiles, key, profile)
+                if profile is not None and self._profile_cache_path is not None:
+                    self._save_profiles()
             finally:
                 with self._locks_guard:
                     if self._probing.get(key) is gate:

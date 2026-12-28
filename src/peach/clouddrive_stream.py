@@ -363,6 +363,22 @@ class CloudDriveStreamService:
         if not remote_root:
             mounts = self._mounts(client, client_key)
             remote_root = clouddrive_proxy.media_remote_path(declared_root, mount, prefixes, mounts)
+            if not remote_root:
+                # macOS 的 CloudDrive2 macFUSE 挂载会上报 localMount=true，仍需按 mountPoint 映射云端源目录。
+                best: tuple[int, str] | None = None
+                for point in mounts:
+                    if not getattr(point, "isMounted", False):
+                        continue
+                    source_dir = str(getattr(point, "sourceDir", "") or "")
+                    mount_point = str(getattr(point, "mountPoint", "") or "")
+                    if not source_dir.startswith("/") or not mount_point:
+                        continue
+                    tail_rel = clouddrive_proxy._relative(mount, mount_point)
+                    if tail_rel is not None:
+                        candidate = (len(mount_point), str(PurePosixPath(source_dir, *tail_rel)))
+                        if best is None or candidate[0] > best[0]:
+                            best = candidate
+                remote_root = best[1] if best is not None else ""
         return _join_cloud_path(remote_root, tail)
 
     def _cached(self, key: tuple[int, str, str, str]) -> _ResolvedTarget | None | object:

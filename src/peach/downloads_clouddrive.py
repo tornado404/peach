@@ -411,8 +411,15 @@ class CloudDriveClient:
             response_deserializer=DownloadUrlPathInfo.FromString,
         )
         try:
+            remote_path = self.remote(path)
+        except DownloadError as error:
+            # 最小权限令牌没有 GetApiTokenInfo 权限时退回原路径，由服务端自行按令牌根目录校验。
+            if "token management permission required" not in str(error):
+                raise
+            remote_path = path
+        try:
             return stub(
-                GetDownloadUrlPathRequest(path=self.remote(path), preview=preview,
+                GetDownloadUrlPathRequest(path=remote_path, preview=preview,
                                           lazy_read=lazy_read, get_direct_url=get_direct_url),
                 timeout=self.timeout,
                 metadata=(("authorization", f"Bearer {self.token}"),),

@@ -567,6 +567,64 @@ class HeaderRepairStoreTests(unittest.TestCase):
         self.assertFalse(stale.exists())
         self.assertEqual(self.store.lookup(6297, self.source), self.header)
 
+    def test_missing_sidecar_is_negative_cached_within_ttl_and_refreshed_after_expiry(self):
+        clock = [100.0]
+        with patch.object(mp4repair.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(mp4repair, "read_sidecar", wraps=mp4repair.read_sidecar) as reader:
+            for _ in range(5):
+                self.assertIsNone(self.store.lookup(6297, self.source))
+            self.assertEqual(reader.call_count, 1)
+            clock[0] += mp4repair.NEGATIVE_CACHE_TTL_SECONDS + 0.1
+            self.assertIsNone(self.store.lookup(6297, self.source))
+            self.assertEqual(reader.call_count, 2)
+
+    def test_repair_now_invalidates_negative_cache_entry(self):
+        self.assertIsNone(self.store.lookup(6297, self.source))
+        self.assertIn(self.sidecar().name, self.store._missing)
+
+        with patch.object(mp4repair, "repaired_header", return_value=self.header):
+            self.assertTrue(self.store.repair_now(6297, self.source))
+
+        self.assertNotIn(self.sidecar().name, self.store._missing)
+        self.assertEqual(self.store.lookup(6297, self.source), self.header)
+
+    def test_source_fingerprint_change_bypasses_negative_cache(self):
+        self.assertIsNone(self.store.lookup(6297, self.source))
+        self.source.write_bytes(b"z" * 65)
+        write_sidecar(self.sidecar(), self.header)
+
+        self.assertEqual(self.store.lookup(6297, self.source), self.header)
+
+    def test_negative_cache_size_is_bounded(self):
+        store = HeaderRepairStore(self.root / "cache", _Resolver(), missing_cache_size=2)
+        sources = []
+        for index in range(3):
+            item = self.root / f"movie-{index}.mp4"
+            item.write_bytes(b"x" * (64 + index))
+            sources.append(item)
+            self.assertIsNone(store.lookup(100 + index, item))
+        self.assertEqual(len(store._missing), 2)
+        self.assertNotIn(store._name(100, sources[0]), store._missing)
+        self.assertIn(store._name(102, sources[2]), store._missing)
+
+    def test_concurrent_repair_prevents_stale_negative_cache_entry(self):
+        real_read_sidecar = mp4repair.read_sidecar
+        triggered = False
+
+        def read_while_repair_runs(path: Path):
+            nonlocal triggered
+            if not triggered:
+                triggered = True
+                with patch.object(mp4repair, "repaired_header", return_value=self.header):
+                    self.assertTrue(self.store.repair_now(6297, self.source))
+                return None
+            return real_read_sidecar(path)
+
+        with patch.object(mp4repair, "read_sidecar", side_effect=read_while_repair_runs):
+            self.assertIsNone(self.store.lookup(6297, self.source))
+        self.assertNotIn(self.sidecar().name, self.store._missing)
+        self.assertEqual(self.store.lookup(6297, self.source), self.header)
+
 
 def _never_called(source: Path, ffprobe: Path):
     raise AssertionError("不该再算一遍")

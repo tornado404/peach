@@ -174,10 +174,10 @@ class ScrapingAccessTests(unittest.TestCase):
                 self.assertEqual(shared.call_args.kwargs["direct"], direct)
                 self.assertEqual(shared.call_args.kwargs["proxy"], proxy)
 
-    def test_the_background_browser_mode_defaults_to_a_window_and_is_read_at_launch(self):
-        """后台采集浏览器默认保留窗口；设置成无窗口后，浏览器下次拉起时读到的是新模式。"""
+    def test_the_background_browser_mode_defaults_to_headless_and_is_read_at_launch(self):
+        """后台采集浏览器默认无窗口；切到保留窗口后，浏览器下次拉起时读到的是新模式。"""
         from peach.scraping_access import browser_mode, save_browser_mode
-        self.assertEqual(browser_mode(self.root), "window")
+        self.assertEqual(browser_mode(self.root), "headless")
         transport = SourceTransport(self.root)
         self.addCleanup(transport.close)
         with patch("peach.browser_transport.shared") as shared:
@@ -186,6 +186,8 @@ class ScrapingAccessTests(unittest.TestCase):
         session = patch("peach.browser_transport.window_session", return_value=True)
         self.addCleanup(session.stop)
         display = session.start()
+        self.assertTrue(headless())
+        self.assertEqual(save_browser_mode(self.root, "window"), "window")
         self.assertFalse(headless())
         display.return_value = False
         self.assertTrue(headless())
@@ -207,7 +209,7 @@ class ScrapingAccessTests(unittest.TestCase):
                              {"ok": True, "browser_mode": "window"})
         self.assertEqual(q_scraping(contract, {})["browser_mode"], "window")
         (self.root / "scraping-browser.json").write_text("{broken", encoding="utf-8")
-        self.assertEqual(browser_mode(self.root), "window", "存坏了按默认")
+        self.assertEqual(browser_mode(self.root), "headless", "存坏了按默认")
 
     def test_switching_networks_releases_the_previous_exit_cooldown(self):
         from peach.scraping_access import pause_source, paused_until

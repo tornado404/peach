@@ -169,6 +169,8 @@ class ServerSettings:
     #: 只对上面那个源生效的 HTTP 代理；空串表示直连。macOS 上 LaunchAgent 的 Python
     #: 可能拿不到 Local Network 权限，那种机器才需要填。
     review_writer_proxy: str = ""
+    #: CloudDrive2 直连播放模式：`off`（默认）、`proxy`（同源代理）、`redirect`（仅安全 HTTPS 直链 302）。
+    clouddrive_stream_mode: str = "off"
 
 
 @dataclass(frozen=True)
@@ -394,6 +396,9 @@ def _merge(
         review_writer_proxy=_string(
             server_table, "review_writer_proxy", fallback.review_writer_proxy,
             path, "server."),
+        clouddrive_stream_mode=_string(
+            server_table, "clouddrive_stream_mode", fallback.clouddrive_stream_mode,
+            path, "server."),
     )
 
     replication_table = _table(document, "replication", path)
@@ -458,6 +463,7 @@ _SERVER_ENV = {
     "PEACH_MDNS_NAME": "mdns_name",
     "PEACH_REVIEW_WRITER_ORIGIN": "review_writer_origin",
     "PEACH_REVIEW_WRITER_PROXY": "review_writer_proxy",
+    "PEACH_CLOUDDRIVE_STREAM_MODE": "clouddrive_stream_mode",
 }
 _REPLICATION_ENV = {
     "PEACH_SHARED_DATA_ROOT": "shared_root",
@@ -616,13 +622,16 @@ def render(config: PeachConfig, *, language: str | None = None) -> str:
     for key, value in roots.items():
         lines += ["", f"[media.storage_roots.{_render_key(key)}]", *_render_pairs(value)]
     lines += ["", "[server]", *comment("server")]
-    lines += _render_pairs({
+    server_pairs = {
         "host": config.server.host,
         "port": config.server.port,
         "mdns_name": config.server.mdns_name,
         "review_writer_origin": config.server.review_writer_origin,
         "review_writer_proxy": config.server.review_writer_proxy,
-    })
+    }
+    if config.server.clouddrive_stream_mode and config.server.clouddrive_stream_mode != "off":
+        server_pairs["clouddrive_stream_mode"] = config.server.clouddrive_stream_mode
+    lines += _render_pairs(server_pairs)
     lines += ["", "[replication]", *comment("replication")]
     lines += _render_pairs({
         "enabled": config.replication.enabled,

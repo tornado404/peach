@@ -108,22 +108,25 @@ class TranscodeServiceTests(unittest.TestCase):
             self.assertEqual(service.hardware.diagnostic_snapshot()['probe_status'], 'not-probed')
 
     def test_original_trial_only_for_streams_the_browser_can_decode_and_hear(self):
-        for name, codec, pixel, audio, decode, expected in (
-            ("movie.mkv", "h264", "yuv420p", "aac", frozenset(), True),
-            ("movie.mkv", "h264", "yuv420p", "opus", frozenset(), True),
-            ("movie.mkv", "h264", "yuv420p", "ac3", frozenset(), False),
-            ("movie.mkv", "hevc", "yuv420p", "aac", frozenset(), False),
-            ("movie.mkv", "hevc", "yuv420p", "aac", frozenset({"hevc"}), True),
-            ("movie.mkv", "h264", "yuv420p10le", "aac", frozenset(), False),
-            ("movie.avi", "h264", "yuv420p", "aac", frozenset(), False),
+        for name, codec, pixel, audio, tag, decode, expected in (
+            ("movie.mkv", "h264", "yuv420p", "aac", "", frozenset(), True),
+            ("movie.mkv", "h264", "yuv420p", "opus", "", frozenset(), True),
+            ("movie.mkv", "h264", "yuv420p", "ac3", "", frozenset(), False),
+            ("movie.mkv", "hevc", "yuv420p", "aac", "", frozenset(), False),
+            ("movie.mkv", "hevc", "yuv420p", "aac", "", frozenset({"hevc"}), True),
+            ("movie.mp4", "hevc", "yuv420p", "aac", "hev1", frozenset({"hevc"}), False),
+            ("movie.mp4", "hevc", "yuv420p", "aac", "hev1", frozenset({"hevc", "hev1"}), True),
+            ("movie.mp4", "hevc", "yuv420p", "aac", "hvc1", frozenset({"hevc"}), True),
+            ("movie.mkv", "h264", "yuv420p10le", "aac", "", frozenset(), False),
+            ("movie.avi", "h264", "yuv420p", "aac", "", frozenset(), False),
         ):
-            with self.subTest(name=name, codec=codec, audio=audio, decode=sorted(decode)), \
+            with self.subTest(name=name, codec=codec, audio=audio, tag=tag, decode=sorted(decode)), \
                     tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
                 source = root / name
                 source.write_bytes(b"source")
                 service = TranscodeService(_Resolver(root / "ffmpeg", root / "ffprobe"), root / "cache")
-                streams = [{"codec_type": "video", "codec_name": codec, "pix_fmt": pixel},
+                streams = [{"codec_type": "video", "codec_name": codec, "pix_fmt": pixel, "codec_tag_string": tag},
                            {"codec_type": "audio", "codec_name": audio}]
                 with patch("peach.transcodes.subprocess.Popen", side_effect=_media_process([], streams)):
                     self.assertIs(service.original_playable(source, decode=decode), expected)
@@ -799,3 +802,52 @@ class TranscodeServiceTests(unittest.TestCase):
             self.assertTrue(process.killed)
             self.assertEqual(registry.registered, ("s1", process))
             self.assertEqual(registry.unregistered, ("s1", process))
+
+    def test_media_profile_cache_persists_across_restarts_and_invalidates_on_change(self):
+        from peach.transcodes import PROFILE_CACHE_FILE
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            state_root = root / "state"
+            source = root / "movie.mp4"
+            source.write_bytes(b"source-v1")
+            streams = [
+                {"codec_type": "video", "codec_name": "hevc", "pix_fmt": "yuv420p", "codec_tag_string": "hvc1"},
+                {"codec_type": "audio", "codec_name": "aac"},
+            ]
+            commands: list[list[str]] = []
+            first = TranscodeService(
+                _Resolver(root / "ffmpeg", root / "ffprobe"),
+                root / "cache", prefer_hardware=False, state_root=state_root,
+            )
+            with patch("peach.transcodes.subprocess.Popen",
+                       side_effect=_media_process(commands, streams, duration="123.5")):
+                self.assertFalse(first.requires_conversion(source, decode=frozenset({"hevc"})))
+                self.assertAlmostEqual(first.media_duration(source), 123.5)
+            self.assertEqual(sum("ffprobe" in c[0] for c in commands), 1)
+            self.assertTrue((state_root / PROFILE_CACHE_FILE).is_file())
+
+            # 重启后新的 TranscodeService 直接命中持久化缓存，不再调用 ffprobe。
+            restarted = TranscodeService(
+                _Resolver(root / "ffmpeg", root / "ffprobe"),
+                root / "cache", prefer_hardware=False, state_root=state_root,
+            )
+            with patch("peach.transcodes.subprocess.Popen",
+                       side_effect=AssertionError("持久化画像命中时不得再调用 ffprobe")):
+                self.assertFalse(restarted.requires_conversion(source, decode=frozenset({"hevc"})))
+                self.assertAlmostEqual(restarted.media_duration(source), 123.5)
+
+            # 文件内容变化（大小/mtime 改变）后自动失效并重探。
+            source.write_bytes(b"source-v2-changed")
+            new_commands: list[list[str]] = []
+            with patch("peach.transcodes.subprocess.Popen",
+                       side_effect=_media_process(new_commands, streams, duration="200.0")):
+                self.assertAlmostEqual(restarted.media_duration(source), 200.0)
+            self.assertEqual(sum("ffprobe" in c[0] for c in new_commands), 1)
+
+            # 损坏的缓存文件被静默忽略，服务照常启动。
+            (state_root / PROFILE_CACHE_FILE).write_text("{corrupt", encoding="utf-8")
+            recovered = TranscodeService(
+                _Resolver(root / "ffmpeg", root / "ffprobe"),
+                root / "cache", prefer_hardware=False, state_root=state_root,
+            )
+            self.assertEqual(recovered.diagnostic_profile(source)["status"], "unavailable")

@@ -13,6 +13,7 @@ from pathlib import Path
 import queue
 import subprocess
 import sys
+from concurrent.futures import Future, wait
 import threading
 import time
 from types import SimpleNamespace
@@ -36,6 +37,66 @@ REQUEST_SLOTS_PER_MOUNT = 16
 REQUEST_RETRY_SECONDS = 30.0
 #: 全进程超了期还没回的读取线程上限；到了就不再放请求去试卡着的挂载，免得线程越积越多。
 MAX_STUCK_READS = 64
+#: 闲置挂载线程池最多保留的挂载数；超出时先回收既无在途也无迟到读取的最旧池。
+MAX_BOUNDED_POOLS = 16
+
+
+class _DaemonThreadPoolExecutor:
+    """有界守护线程池：仅使用公开标准库原语，不登记进 `atexit` 的 `_threads_queues`。
+
+    工作线程为 daemon 且进程退出时不 `join()`，避免卡在不可中断挂载调用上的线程阻塞关闭，
+    也不依赖各 Python 版本不同的 `ThreadPoolExecutor` 私有实现细节。
+    """
+
+    def __init__(self, max_workers: int, thread_name_prefix: str = 'PeachMediaDeadline'):
+        self._max_workers = max(1, max_workers)
+        self._thread_name_prefix = thread_name_prefix
+        self._lock = threading.Lock()
+        self._queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._busy = 0
+        self._workers = 0
+        self._shutdown = False
+
+    def _run_worker(self):
+        while True:
+            task = self._queue.get()
+            if task is None:
+                with self._lock:
+                    self._workers -= 1
+                return
+            try:
+                task()
+            finally:
+                with self._lock:
+                    self._busy -= 1
+
+    def submit(self, task):
+        with self._lock:
+            if self._shutdown:
+                raise RuntimeError('cannot schedule new futures after shutdown')
+            self._busy += 1
+            if self._busy > self._workers and self._workers < self._max_workers:
+                thread_name = f'{self._thread_name_prefix}_{self._workers}'
+                thread = threading.Thread(target=self._run_worker, name=thread_name, daemon=True)
+                self._workers += 1
+                try:
+                    thread.start()
+                except BaseException:
+                    self._workers -= 1
+                    self._busy -= 1
+                    raise
+            self._queue.put(task)
+
+    def shutdown(self, wait: bool = False):
+        del wait
+        with self._lock:
+            if self._shutdown:
+                return
+            self._shutdown = True
+            count = self._workers
+        for _ in range(count):
+            self._queue.put(None)
+
 
 _bounded_lock = threading.Lock()
 _bounded_active: dict = {}
@@ -43,6 +104,8 @@ _bounded_active: dict = {}
 _bounded_stuck: dict = {}
 #: 超了期还没回的读取，按挂载记。挂载放行后仍留着计数，线程真正返回才去掉。
 _bounded_late: dict = {}
+#: 挂载名 → 该挂载专属的有界守护线程池；不同挂载互不抢槽位，单挂载卡死不饿死其他挂载。
+_bounded_pools: dict = {}
 
 
 def mount_key(path):
@@ -90,22 +153,45 @@ def _admit(key):
     return True
 
 
+def _acquire_pool(key):
+    """调用方持 `_bounded_lock`：取回或新建该挂载的守护线程池，并返回待回收的闲置旧池。"""
+    pool = _bounded_pools.pop(key, None)
+    if pool is not None:
+        _bounded_pools[key] = pool
+        return pool, []
+    evicted = []
+    if len(_bounded_pools) >= MAX_BOUNDED_POOLS:
+        idle_keys = [name for name in _bounded_pools
+                     if not _bounded_active.get(name) and not _bounded_late.get(name)]
+        for name in idle_keys[:len(_bounded_pools) - MAX_BOUNDED_POOLS + 1]:
+            evicted.append(_bounded_pools.pop(name))
+    pool = _DaemonThreadPoolExecutor(
+        max_workers=max(1, REQUEST_SLOTS_PER_MOUNT),
+        thread_name_prefix='PeachMediaDeadline',
+    )
+    _bounded_pools[key] = pool
+    return pool, evicted
+
+
+def _decrement_active(key):
+    """调用方持 `_bounded_lock`：提交失败时回退在途计数。"""
+    remaining = _bounded_active.get(key, 1) - 1
+    if remaining:
+        _bounded_active[key] = remaining
+    else:
+        _bounded_active.pop(key, None)
+
+
 def bounded(key, call, *args, timeout=None, **kwargs):
     """在请求路径上带期限地做一次挂载读取，到期抛超时（`OSError` 的子类）。
 
     子进程（`file_stat` 等）每次要起一个解释器，约 150 毫秒，放不进每个 Range 请求和一屏几十张
-    缩略图；这里改在后台线程里读，调用方只等到期限。卡住的那次读取收不回来，线程照旧挂着；
-    为免越挂越多，同一挂载（`key`）上有读取超了期还没返回时，后来的请求不再开线程，直接按超时回。
-    那次读取自己返回，或隔 `REQUEST_RETRY_SECONDS` 放过去试的一个请求在期限内答上了，挂载就放行：
-    一次丢在挂载层里永远不回的读取，不能让整个盘到重启前都打不开。线程不占 anyio 的线程池，
-    `/healthz` 不受连累。
+    缩略图；这里改在按挂载隔离的守护线程池里读，复用空闲线程，调用方只等到期限。卡住的那次读取
+    收不回来，工作线程照旧挂着，也不阻止进程退出；为免越挂越多，同一挂载（`key`）上有读取超了期
+    还没返回时，后来的请求不再投递任务，直接按超时回。那次读取自己返回，或隔 `REQUEST_RETRY_SECONDS`
+    放过去试的一个请求在期限内答上了，挂载就放行：一次丢在挂载层里永远不回的读取，不能让整个盘
+    到重启前都打不开，也不连累其他挂载与 anyio 的线程池。
     """
-    import time
-    from concurrent.futures import Future, wait
-    with _bounded_lock:
-        if not _admit(key):
-            raise CodedTimeoutError(errno.ETIMEDOUT, 'errors.mediaIo.readTimedOut', filename=str(key))
-        _bounded_active[key] = _bounded_active.get(key, 0) + 1
     box = Future()
 
     def run():
@@ -115,10 +201,22 @@ def bounded(key, call, *args, timeout=None, **kwargs):
             box.set_exception(error)
         finally:
             _release(key, box)
-    try:
-        threading.Thread(target=run, name='PeachMediaDeadline', daemon=True).start()
-    except RuntimeError:
-        _release(key, box)
+
+    evicted = []
+    submit_failed = False
+    with _bounded_lock:
+        if not _admit(key):
+            raise CodedTimeoutError(errno.ETIMEDOUT, 'errors.mediaIo.readTimedOut', filename=str(key))
+        _bounded_active[key] = _bounded_active.get(key, 0) + 1
+        pool, evicted = _acquire_pool(key)
+        try:
+            pool.submit(run)
+        except RuntimeError:
+            _decrement_active(key)
+            submit_failed = True
+    for old_pool in evicted:
+        old_pool.shutdown(wait=False)
+    if submit_failed:
         raise CodedOSError(errno.EIO, 'errors.mediaIo.readerFailed', filename=str(key)) from None
     wait([box], timeout=REQUEST_TIMEOUT_SECONDS if timeout is None else timeout)
     with _bounded_lock:

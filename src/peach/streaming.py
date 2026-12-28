@@ -424,4 +424,4 @@ class SplicedMp4Response(Response):
                 yield chunk
                 remaining -= len(chunk)
         finally:
-            handle.close()
+            await asyncio.shield(asyncio.get_running_loop().run_in_executor(STREAM_EXECUTOR, handle.close))

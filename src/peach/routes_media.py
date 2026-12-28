@@ -20,7 +20,7 @@ import threading
 import time
 from functools import partial
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Iterable, Literal
 from urllib.parse import quote, urlsplit
 
@@ -30,6 +30,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import (
     FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response,
 )
+from starlette.concurrency import run_in_threadpool
 from starlette.staticfiles import StaticFiles
 from starlette.background import BackgroundTask, BackgroundTasks
 from starlette.requests import ClientDisconnect
@@ -55,6 +56,7 @@ from .follow_stream import (
     FollowMediaUnavailable, FollowProxyError, ResolvedFollowMedia, open_upstream,
 )
 from .media import MediaOffline, MediaUnavailable
+from .media_sources import CLOUD_LOCATIONS
 from .previews import ENTITY_IMAGE_KINDS, ENTITY_THUMB_TYPE, PreviewUnavailable, entity_image_key
 from .remote_media_cache import AVATAR_REFRESH_SECONDS, FAVICON_REFRESH_SECONDS, cache_for
 from .preview_cache import PreviewCache
@@ -65,7 +67,9 @@ from .streaming import (
     BufferedFileResponse, CancellableFileResponse, SplicedMp4Response, run_until_disconnect,
 )
 from .remote_media_cache import MEDIA_SECURITY_HEADERS
-from .transcodes import TranscodeCancelled, TranscodeNeedsSession, TranscodeUnavailable, parse_decode
+from .transcodes import (
+    BROWSER_NATIVE_SUFFIXES, TranscodeCancelled, TranscodeNeedsSession, TranscodeUnavailable, parse_decode,
+)
 from .user_messages import UserFacingError, UserValueError, error_detail, error_fields, message_fields
 from .web_subtitle_tracks import _subtitle_bytes, _subtitle_rows, subtitle_tracks
 
@@ -166,7 +170,8 @@ def _repaired_header(state, asset_id: int, source: Path, stat=None):
 
 
 def _needs_conversion(state, asset_id: int, source: Path, session: str,
-                      decode: frozenset[str] = frozenset(), *, stat=None) -> bool:
+                      decode: frozenset[str] = frozenset(), *, stat=None,
+                      location: str = "", allow_cloud_repair: bool = False) -> bool:
     """起播时要不要转码。只有 `/api/stream-plan` 问这一句。
 
     缺 ctts 的片子只是时间戳错乱，重建一份头就能直接按 Range 播，不必重编码。头还没
@@ -176,6 +181,7 @@ def _needs_conversion(state, asset_id: int, source: Path, session: str,
     会让固定 6 秒的计划换成按关键帧切的，剩下的分片索引全对不上。
 
     `decode` 是浏览器报的解码能力（ADR-0163）：报了能解 HEVC，HEVC 的 MP4 就不算要转码。
+    云端挂载默认不自动发起整片 `ffprobe` 解码，避免播放期间静默拉取数 GB 原文件。
     """
     if not state.transcode_service.requires_conversion(
             source, session=session, registry=state.stream_sessions, stat=stat, decode=decode):
@@ -186,6 +192,8 @@ def _needs_conversion(state, asset_id: int, source: Path, session: str,
         return True
     if store.lookup(asset_id, source, stat=stat) is not None:
         return False
+    if not allow_cloud_repair and location in CLOUD_LOCATIONS:
+        return True
     store.request(asset_id, source)
     return True
 
@@ -355,19 +363,21 @@ def _playback_tracker(state, asset_id: int):
     return lambda connect, alive: trackers.start(Session(asset_id, connect, alive, report))
 
 
-def _external_asset(request: Request, asset_id: int, ticket: str, origin: str):
+def _external_asset_record(request: Request, asset_id: int, ticket: str, origin: str):
     from .external_playback import valid
     from fastapi import HTTPException
     state = request.app.state
     if not origin or not valid(state.external_playback_key, asset_id, ticket, origin=origin):
         raise HTTPException(401, message_fields("api.media.playbackLinkExpired"))
-    asset = state.media_engine.asset(asset_id)
-    return state.media_engine.filesystem.file_for(asset, thumbnail=False)
+    return state.media_engine.asset(asset_id)
 
 
-@router.api_route("/external-stream/{id}", methods=["GET", "HEAD"])
-def external_stream(request: Request, id: int, ticket: str, origin: str = ''):
-    path = _external_asset(request, id, ticket, origin)
+def _external_asset(request: Request, asset_id: int, ticket: str, origin: str):
+    asset = _external_asset_record(request, asset_id, ticket, origin)
+    return request.app.state.media_engine.filesystem.file_for(asset, thumbnail=False)
+
+
+def _external_local_response(request: Request, id: int, path):
     from . import strm, strm_stream
     if strm.is_pointer(path):
         return strm_stream.proxy(request, id, path)
@@ -376,6 +386,21 @@ def external_stream(request: Request, id: int, ticket: str, origin: str = ''):
         from .smb_response import SmbResponse
         return SmbResponse(path)
     return BufferedFileResponse(path, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+
+@router.api_route("/external-stream/{id}", methods=["GET", "HEAD"])
+async def external_stream(request: Request, id: int, ticket: str, origin: str = ''):
+    from . import clouddrive_stream, strm
+    asset = await run_in_threadpool(_external_asset_record, request, id, ticket, origin)
+    request.scope['peach.media_source'] = asset.location
+    suffix = PureWindowsPath(asset.path).suffix.lower()
+    if (asset.location in CLOUD_LOCATIONS and suffix != strm.POINTER_SUFFIX
+            and suffix not in strm.DISC_SUFFIXES):
+        bypass = await clouddrive_stream.maybe_response(request, asset)
+        if bypass is not None:
+            return bypass
+    path = await run_in_threadpool(request.app.state.media_engine.filesystem.file_for, asset, thumbnail=False)
+    return _external_local_response(request, id, path)
 
 
 @router.get("/external-playlist/{id}.m3u")
@@ -387,18 +412,10 @@ def external_playlist(request: Request, id: int, ticket: str, origin: str = ''):
                                       "Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
 
-@router.api_route("/stream", methods=["GET", "HEAD"])
-def stream(request: Request, id: int, session: str = "", decode: str = "", original: bool = False,
-           args: dict[str, str] = Depends(require_auth)):
-    started = time.monotonic()
+def _stream_local(request: Request, asset, id: int, session: str, decode: str, original: bool,
+                  started: float, initial: bool):
     state = request.app.state
-    if session and request.method == "GET":
-        state.playback_loudness.note_activity()
     from .error_reporting import local_event
-    byte_range = request.headers.get('range', '')
-    initial = request.method == 'GET' and (not byte_range or byte_range.startswith('bytes=0-'))
-    asset = state.media_engine.asset(id)
-    request.scope['peach.media_source'] = asset.location
     # 拖一次进度条就是一串 Range 请求，片源在网盘上时每次 stat 都是一趟网络往返：确认存在时
     # 取到的那一次 stat 一路传给头修复查询、画像缓存和文件响应，一个请求只问一次。
     path, source_stat = state.media_engine.filesystem.located(asset)
@@ -453,6 +470,29 @@ def stream(request: Request, id: int, session: str = "", decode: str = "", origi
     return response
 
 
+@router.api_route("/stream", methods=["GET", "HEAD"])
+async def stream(request: Request, id: int, session: str = "", decode: str = "", original: bool = False,
+                 args: dict[str, str] = Depends(require_auth)):
+    started = time.monotonic()
+    state = request.app.state
+    if session and request.method == "GET":
+        state.playback_loudness.note_activity()
+    byte_range = request.headers.get('range', '')
+    initial = request.method == 'GET' and (not byte_range or byte_range.startswith('bytes=0-'))
+    asset = await run_in_threadpool(state.media_engine.asset, id)
+    request.scope['peach.media_source'] = asset.location
+    from . import clouddrive_stream, strm
+    suffix = PureWindowsPath(asset.path).suffix.lower()
+    if (not original and asset.location in CLOUD_LOCATIONS
+            and suffix in BROWSER_NATIVE_SUFFIXES
+            and suffix != strm.POINTER_SUFFIX
+            and suffix not in strm.DISC_SUFFIXES):
+        bypass = await clouddrive_stream.maybe_response(request, asset, session=session)
+        if bypass is not None:
+            return bypass
+    return await run_in_threadpool(_stream_local, request, asset, id, session, decode, original, started, initial)
+
+
 @router.get("/api/stream-plan")
 def stream_plan(request: Request, id: int, session: str = "", mode: str = "", decode: str = "",
                 args: dict[str, str] = Depends(require_auth)):
@@ -483,7 +523,8 @@ def stream_plan(request: Request, id: int, session: str = "", mode: str = "", de
     if source_path.suffix.lower() in strm.DISC_SUFFIXES:
         return JSONResponse(message_fields('api.media.discNeedsExternalPlayer', key='error'), status_code=415)
     capabilities = parse_decode(decode)
-    conversion = _needs_conversion(state, id, source_path, session, capabilities, stat=source_stat)
+    conversion = _needs_conversion(
+        state, id, source_path, session, capabilities, stat=source_stat, location=asset.location)
     reason = plan.reason
     if (conversion and state.transcode_service.has_cached_remux(id, source_stat)
             and state.transcode_service.remuxes(source_path, session=session, registry=state.stream_sessions,

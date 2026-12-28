@@ -70,6 +70,17 @@ MDNS_NAME: str = _SETTINGS.server.mdns_name
 MDNS_HOSTNAME: str = f"{MDNS_NAME}.local"
 SERVE_HOST: str = _SETTINGS.server.host
 SERVE_PORT: int = _SETTINGS.server.port
+CLOUDDRIVE_STREAM_MODES: tuple[str, ...] = ("off", "proxy", "redirect")
+
+
+def normalize_clouddrive_stream_mode(value: str | None) -> str:
+    mode = (value or "").strip().lower()
+    return mode if mode in CLOUDDRIVE_STREAM_MODES else "off"
+
+
+CLOUDDRIVE_STREAM_MODE: str = normalize_clouddrive_stream_mode(
+    os.environ.get("PEACH_CLOUDDRIVE_STREAM_MODE", _SETTINGS.server.clouddrive_stream_mode)
+)
 TUNNEL_ENABLED: bool = _SETTINGS.tunnel.enabled
 CLOUDFLARED_BINARY: str = _SETTINGS.tunnel.binary
 TUNNEL_MODE: str = _SETTINGS.tunnel.mode
@@ -128,6 +139,8 @@ class PeachSettings:
     # 某些 macOS LaunchAgent 的 Python 拿不到 Local Network 权限，只能经本机代理兜底。
     review_writer_proxy: str = os.environ.get(
         "PEACH_REVIEW_WRITER_PROXY", _SETTINGS.server.review_writer_proxy)
+    #: CloudDrive2 直连播放模式：`off` | `proxy` | `redirect`。
+    clouddrive_stream_mode: str = CLOUDDRIVE_STREAM_MODE
     # 本机挂载不到的来源不进授权列表，对应资产按「脱盘」处理而不是报错。
     allowed_media_roots: tuple[Path, ...] = translate_roots(MEDIA_ROOT_DECLARATIONS)
     snapshot_root: Path = GENERATED_DIR / "snapshots"

@@ -229,6 +229,66 @@ describe('片源判据', () => {
     expect(JSON.parse(document.documentElement.dataset.peachStreamCancel || 'null')).toEqual({ cancelled: 1 });
   });
 
+  it('取消详情流时会中止在途 stream-plan 请求', async () => {
+    let planSignal: AbortSignal | undefined;
+    let deliverPlan!: (response: Response) => void;
+    const fetcher = vi.fn((url: string, init?: RequestInit) => {
+      if (url.startsWith('/api/stream-plan')) {
+        planSignal = init?.signal ?? undefined;
+        return new Promise<Response>((resolve) => { deliverPlan = resolve });
+      }
+      return Promise.resolve(new Response('{"cancelled":1}', { headers: { 'Content-Type': 'application/json' } }));
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const pending = detailStreamSource({ id: 12 });
+    await vi.waitFor(() => expect(planSignal).toBeDefined());
+    expect(planSignal?.aborted).toBe(false);
+    cancelDetailStream();
+    expect(planSignal?.aborted).toBe(true);
+    deliverPlan(new Response('{}', { status: 200 }));
+    await pending;
+    expect(detailStreamSession()).toBe('');
+  });
+
+  it('详情挂播放器时 stream-plan 与续播位置和 Video.js 加载并行，只发一次', async () => {
+    configurePlayer(host());
+    let releaseMemory!: () => void;
+    let releaseVideojs!: (factory: typeof createV10Player) => void;
+    const planUrls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn((url: string) => {
+      if (url.startsWith('/api/player/memory')) {
+        return new Promise<Response>((resolve) => {
+          releaseMemory = () => resolve(new Response('{"position":null}', { headers: { 'Content-Type': 'application/json' } }));
+        });
+      }
+      if (url.startsWith('/api/stream-plan')) {
+        planUrls.push(url);
+        return Promise.resolve(new Response(JSON.stringify({ protocol: 'range', src: '/stream?id=13', mime_type: 'video/mp4' }),
+          { headers: { 'Content-Type': 'application/json' } }));
+      }
+      return Promise.resolve(new Response('{}', { headers: { 'Content-Type': 'application/json' } }));
+    }));
+    vi.spyOn(videojsLoader, 'ensureVideojs').mockImplementationOnce(() => new Promise((resolve) => { releaseVideojs = resolve }));
+    const dispose = mountPlayer(document.createElement('video'), { kind: 'item', item: { id: 13 }, chrome: false });
+    await vi.waitFor(() => expect(planUrls).toHaveLength(1));
+    releaseMemory();
+    await flush();
+    expect(planUrls).toHaveLength(1);
+    releaseVideojs(() => {
+      const shell = document.createElement('div');
+      let disposed = false;
+      return {
+        el: () => shell, on: () => {}, one: () => {}, ready: () => {},
+        isDisposed: () => disposed, dispose: () => { disposed = true }, pause: () => {},
+        src: () => {}, play: () => Promise.resolve(), duration: () => 0, currentSource: () => ({}),
+      } as unknown as VjsPlayer;
+    });
+    await flush(); await flush();
+    expect(planUrls).toHaveLength(1);
+    dispose();
+    cancelDetailStream();
+  });
+
   it('STRM 的文件类型使用服务端播放计划', async () => {
     stubFetch(() => ({ protocol: 'range', src: '/stream?id=6', mime_type: 'video/webm' }));
     expect(await playableStreamSource({ id: 6, name: 'ABC-123.strm' }, 'strm'))

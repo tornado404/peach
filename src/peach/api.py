@@ -1017,6 +1017,9 @@ def create_app(
             await asyncio.to_thread(tunnel_manager.stop)
             http_transport.close()
             follow_media_resolver.close()
+            clouddrive_stream = getattr(_app.state, "clouddrive_stream", None)
+            if clouddrive_stream is not None:
+                await clouddrive_stream.aclose()
             hls_plan_executor.shutdown(wait=False, cancel_futures=True)
             shutdown_stream_executor()
 

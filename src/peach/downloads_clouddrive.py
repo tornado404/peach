@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 import grpc
-from google.protobuf import empty_pb2
+from google.protobuf import descriptor_pb2, descriptor_pool, empty_pb2, message_factory
 
 from . import downloads_clouddrive_pb2 as pb
 from . import interface_text
@@ -69,6 +69,49 @@ CLOUDS_115 = frozenset({"115", "115open"})
 CLOUDS_PIKPAK = frozenset({"pikpak"})
 #: 115 目标目录留空时，在 115 前缀下建议的文件夹名。
 SUGGESTED_FOLDER = SUGGESTED_CLOUD_FOLDER
+
+def _download_url_messages():
+    """动态构造官方 GetDownloadUrlPath 消息，避免改动已生成的 pb2 文件。"""
+    proto = descriptor_pb2.FileDescriptorProto(
+        name="peach_downloads_clouddrive_url.proto",
+        package="peach_downloads_clouddrive_url",
+        syntax="proto3",
+    )
+    request = proto.message_type.add(name="GetDownloadUrlPathRequest")
+    request.field.add(name="path", number=1, type=9, label=1)
+    request.field.add(name="preview", number=2, type=8, label=1)
+    request.field.add(name="lazy_read", number=3, type=8, label=1)
+    request.field.add(name="get_direct_url", number=4, type=8, label=1)
+
+    reply = proto.message_type.add(name="DownloadUrlPathInfo")
+    reply.field.add(name="downloadUrlPath", number=1, type=9, label=1)
+    expires_index = len(reply.oneof_decl)
+    reply.oneof_decl.add(name="_expiresIn")
+    reply.field.add(name="expiresIn", number=2, type=4, label=1,
+                    proto3_optional=True, oneof_index=expires_index)
+    for name, number in (("directUrl", 3), ("userAgent", 4)):
+        index = len(reply.oneof_decl)
+        reply.oneof_decl.add(name="_" + name)
+        reply.field.add(name=name, number=number, type=9, label=1,
+                        proto3_optional=True, oneof_index=index)
+    entry = reply.nested_type.add(name="AdditionalHeadersEntry")
+    entry.options.map_entry = True
+    entry.field.add(name="key", number=1, type=9, label=1)
+    entry.field.add(name="value", number=2, type=9, label=1)
+    reply.field.add(name="additionalHeaders", number=5, type=11, label=3,
+                    type_name=".peach_downloads_clouddrive_url.DownloadUrlPathInfo.AdditionalHeadersEntry")
+
+    pool = descriptor_pool.DescriptorPool()
+    pool.Add(proto)
+    return (
+        message_factory.GetMessageClass(
+            pool.FindMessageTypeByName("peach_downloads_clouddrive_url.GetDownloadUrlPathRequest")),
+        message_factory.GetMessageClass(
+            pool.FindMessageTypeByName("peach_downloads_clouddrive_url.DownloadUrlPathInfo")),
+    )
+
+
+GetDownloadUrlPathRequest, DownloadUrlPathInfo = _download_url_messages()
 
 _METHODS = {
     "GetSystemInfo": (empty_pb2.Empty, pb.CloudDriveSystemInfo),
@@ -358,6 +401,31 @@ class CloudDriveClient:
         result = self.call("ListOfflineFilesByPath", pb.FileRequest(path=self.remote(path), forceRefresh=True),
                            "listOffline")
         return list(result.offlineFiles)
+
+    def download_url(self, path: str, *, preview: bool = True, lazy_read: bool = False,
+                     get_direct_url: bool = False):
+        """请求文件的下载或预览路径模板，必要时一并请求云端直链。"""
+        stub = self.channel.unary_unary(
+            SERVICE + "GetDownloadUrlPath",
+            request_serializer=GetDownloadUrlPathRequest.SerializeToString,
+            response_deserializer=DownloadUrlPathInfo.FromString,
+        )
+        try:
+            remote_path = self.remote(path)
+        except DownloadError as error:
+            # 最小权限令牌没有 GetApiTokenInfo 权限时退回原路径，由服务端自行按令牌根目录校验。
+            if "token management permission required" not in str(error):
+                raise
+            remote_path = path
+        try:
+            return stub(
+                GetDownloadUrlPathRequest(path=remote_path, preview=preview,
+                                          lazy_read=lazy_read, get_direct_url=get_direct_url),
+                timeout=self.timeout,
+                metadata=(("authorization", f"Bearer {self.token}"),),
+            )
+        except grpc.RpcError as error:
+            raise _translate(error, "getDownloadUrl") from None
 
     # -- 写
 

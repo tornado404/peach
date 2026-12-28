@@ -509,12 +509,12 @@ def record_source_check(root: Path, source: str, stage: str, record: dict) -> No
 
 #: 后台采集浏览器的模式（ADR-0065 的窗口回退与无窗口两种），存在凭据根下，跟 profile 同一台机器。
 BROWSER_MODE_FILE = "scraping-browser.json"
-#: `window`：窗口留在屏幕外，自动过不了的验证等人从任务栏点开再点；`headless`：不创建窗口，过不了就冷却。
-BROWSER_MODES = ("window", "headless")
+#: `headless`：不创建窗口，过不了就冷却；`window`：窗口留在屏幕外，自动过不了的验证等人从任务栏点开再点。
+BROWSER_MODES = ("headless", "window")
 
 
 def browser_mode(root: Path) -> str:
-    """这台机器后台采集浏览器用哪种模式；没设过、读不出来都按 `window`。"""
+    """这台机器后台采集浏览器用哪种模式；没设过、读不出来都按 `headless`。"""
     try:
         value = json.loads((Path(root) / BROWSER_MODE_FILE).read_text(encoding="utf-8")).get("mode")
     except (OSError, ValueError, AttributeError):

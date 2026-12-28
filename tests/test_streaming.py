@@ -557,7 +557,7 @@ class StreamSessionRegistryTests(unittest.IsolatedAsyncioTestCase):
             bodies.append(message["body"])
             if len(bodies) == 2:
                 disconnected.set()
-                await asyncio.sleep(0)
+                await asyncio.Event().wait()
 
         await response({
             "type": "http", "method": "GET", "path": "/stream",
